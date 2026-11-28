@@ -2,7 +2,13 @@
 
 import { AuthProvider, User } from '@prisma/client';
 import jwt from 'jsonwebtoken';
-import { AuthService } from '../src/services/auth/auth.service';
+import crypto from 'crypto';
+import { AppleLoginInput, AuthService } from '../src/services/auth/auth.service';
+import {
+  AppleIdentityTokenVerifier,
+  AppleKeysUnavailableError,
+} from '../src/services/auth/appleIdentityToken';
+import { AppleAuthClient } from '../src/services/auth/appleAuthClient';
 import { UserRepository } from '../src/repositories/auth/user.repository';
 import { SessionRepository } from '../src/repositories/auth/session.repository';
 import { MailService } from '../src/services/mail/mail.service';
@@ -16,6 +22,8 @@ function buildUser(overrides: Partial<User> = {}): User {
     email: 'maria@example.com',
     passwordHash: null,
     provider: AuthProvider.local,
+    appleId: null,
+    appleRefreshToken: null,
     resetTokenHash: null,
     resetTokenExpiresAt: null,
     createdAt: now,
@@ -36,18 +44,24 @@ describe('AuthService', () => {
     jwtExpiresIn: '1h',
     refreshTokenTtlDays: 60,
     googleClientId: 'google-client-id',
+    appleBundleId: 'com.example.app',
     resetPasswordUrl: 'vagareapp://reset-password',
   };
 
   let userRepository: jest.Mocked<UserRepository>;
   let sessionRepository: jest.Mocked<SessionRepository>;
   let mailService: jest.Mocked<MailService>;
+  let appleVerifier: jest.Mocked<AppleIdentityTokenVerifier>;
+  let appleClient: jest.Mocked<AppleAuthClient>;
   let authService: AuthService;
 
   beforeEach(() => {
     userRepository = {
       findByEmail: jest.fn(),
       findById: jest.fn(),
+      findByAppleId: jest.fn(),
+      linkAppleId: jest.fn(),
+      setAppleRefreshToken: jest.fn(),
       create: jest.fn(),
       update: jest.fn(),
       delete: jest.fn(),
@@ -70,7 +84,24 @@ describe('AuthService', () => {
       sendPasswordResetEmail: jest.fn(),
     } as unknown as jest.Mocked<MailService>;
 
-    authService = new AuthService(userRepository, sessionRepository, config, mailService);
+    appleVerifier = {
+      verify: jest.fn(),
+    } as unknown as jest.Mocked<AppleIdentityTokenVerifier>;
+
+    appleClient = {
+      isConfigured: jest.fn().mockReturnValue(true),
+      exchangeAuthorizationCode: jest.fn().mockResolvedValue('apple-refresh-token'),
+      revokeRefreshToken: jest.fn(),
+    } as unknown as jest.Mocked<AppleAuthClient>;
+
+    authService = new AuthService(
+      userRepository,
+      sessionRepository,
+      config,
+      mailService,
+      appleVerifier,
+      appleClient,
+    );
   });
 
   describe('hashPassword / comparePassword', () => {
@@ -367,6 +398,233 @@ describe('AuthService', () => {
       await expect(authService.googleLogin('bad-token')).rejects.toMatchObject({
         statusCode: 401,
         message: 'Token do Google inválido',
+      });
+    });
+  });
+
+  describe('appleLogin', () => {
+    const rawNonce = 'nonce-original';
+    const hashedNonce = crypto.createHash('sha256').update(rawNonce).digest('hex');
+
+    function mockAppleIdentity(overrides: Record<string, unknown> = {}): void {
+      appleVerifier.verify.mockResolvedValue({
+        sub: 'apple-sub-1',
+        email: 'Maria@Privaterelay.AppleId.com',
+        emailVerified: true,
+        nonce: hashedNonce,
+        ...overrides,
+      });
+    }
+
+    function appleLogin(input: Partial<AppleLoginInput> = {}) {
+      return authService.appleLogin({ identityToken: 'apple-token', nonce: rawNonce, ...input });
+    }
+
+    it('valida o token com o bundle ID configurado', async () => {
+      mockAppleIdentity();
+      userRepository.findByAppleId.mockResolvedValue(buildUser({ appleId: 'apple-sub-1' }));
+
+      await appleLogin();
+
+      expect(appleVerifier.verify).toHaveBeenCalledWith('apple-token', 'com.example.app');
+    });
+
+    it('entra com o usuário já vinculado ao sub da Apple, mesmo sem e-mail no token', async () => {
+      mockAppleIdentity({ email: null });
+      userRepository.findByAppleId.mockResolvedValue(
+        buildUser({ id: 'apple-user', provider: AuthProvider.apple, appleId: 'apple-sub-1' }),
+      );
+
+      const result = await appleLogin();
+
+      expect(userRepository.findByAppleId).toHaveBeenCalledWith('apple-sub-1');
+      expect(userRepository.create).not.toHaveBeenCalled();
+      expect(result.user.id).toBe('apple-user');
+    });
+
+    it('cria usuário apple com o nome enviado no primeiro login e aceita e-mail relay', async () => {
+      mockAppleIdentity();
+      userRepository.findByAppleId.mockResolvedValue(null);
+      userRepository.findByEmail.mockResolvedValue(null);
+      userRepository.create.mockImplementation(async (data) =>
+        buildUser({ ...data, id: 'new-apple-user', appleId: data.appleId ?? null }),
+      );
+
+      const result = await appleLogin({ fullName: '  Maria Silva ' });
+
+      expect(userRepository.create).toHaveBeenCalledWith({
+        name: 'Maria Silva',
+        email: 'maria@privaterelay.appleid.com',
+        passwordHash: null,
+        provider: AuthProvider.apple,
+        appleId: 'apple-sub-1',
+      });
+      expect(result.user.provider).toBe(AuthProvider.apple);
+      expect(result.token).toBeDefined();
+    });
+
+    it('usa nome genérico quando não há nome e o e-mail é relay', async () => {
+      mockAppleIdentity();
+      userRepository.findByAppleId.mockResolvedValue(null);
+      userRepository.findByEmail.mockResolvedValue(null);
+      userRepository.create.mockImplementation(async (data) => buildUser({ ...data }));
+
+      await appleLogin({ fullName: null });
+
+      expect(userRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({ name: 'Usuário Apple' }),
+      );
+    });
+
+    it('usa o prefixo do e-mail como nome quando o e-mail é o real', async () => {
+      mockAppleIdentity({ email: 'joana@icloud.com' });
+      userRepository.findByAppleId.mockResolvedValue(null);
+      userRepository.findByEmail.mockResolvedValue(null);
+      userRepository.create.mockImplementation(async (data) => buildUser({ ...data }));
+
+      await appleLogin();
+
+      expect(userRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({ name: 'joana' }),
+      );
+    });
+
+    it('vincula a Apple a uma conta existente com o mesmo e-mail', async () => {
+      mockAppleIdentity({ email: 'maria@example.com' });
+      userRepository.findByAppleId.mockResolvedValue(null);
+      userRepository.findByEmail.mockResolvedValue(buildUser({ id: 'local-user' }));
+      userRepository.linkAppleId.mockResolvedValue(
+        buildUser({ id: 'local-user', appleId: 'apple-sub-1' }),
+      );
+
+      const result = await appleLogin();
+
+      expect(userRepository.linkAppleId).toHaveBeenCalledWith('local-user', 'apple-sub-1');
+      expect(userRepository.create).not.toHaveBeenCalled();
+      expect(result.user.id).toBe('local-user');
+    });
+
+    it('retorna 409 se o e-mail já está vinculado a outra conta Apple', async () => {
+      mockAppleIdentity({ email: 'maria@example.com' });
+      userRepository.findByAppleId.mockResolvedValue(null);
+      userRepository.findByEmail.mockResolvedValue(buildUser({ appleId: 'outro-sub' }));
+
+      await expect(appleLogin()).rejects.toMatchObject({
+        statusCode: 409,
+      });
+      expect(userRepository.linkAppleId).not.toHaveBeenCalled();
+    });
+
+    it('retorna 401 quando o nonce não confere', async () => {
+      mockAppleIdentity();
+
+      await expect(appleLogin({ nonce: 'outro-nonce' })).rejects.toMatchObject({
+        statusCode: 401,
+        message: 'Token da Apple inválido',
+      });
+      expect(userRepository.findByAppleId).not.toHaveBeenCalled();
+    });
+
+    it('retorna 401 para token inválido', async () => {
+      appleVerifier.verify.mockRejectedValue(new Error('invalid signature'));
+
+      await expect(appleLogin({ identityToken: 'bad-token' })).rejects.toMatchObject({
+        statusCode: 401,
+        message: 'Token da Apple inválido',
+      });
+    });
+
+    it('retorna 503 quando as chaves da Apple estão indisponíveis', async () => {
+      appleVerifier.verify.mockRejectedValue(new AppleKeysUnavailableError('offline'));
+
+      await expect(appleLogin()).rejects.toMatchObject({
+        statusCode: 503,
+      });
+    });
+
+    it('retorna 401 para conta nova sem e-mail verificado', async () => {
+      mockAppleIdentity({ emailVerified: false });
+      userRepository.findByAppleId.mockResolvedValue(null);
+
+      await expect(appleLogin()).rejects.toMatchObject({
+        statusCode: 401,
+        message: 'Não foi possível obter o e-mail da conta Apple',
+      });
+      expect(userRepository.create).not.toHaveBeenCalled();
+    });
+
+    it('retorna 400 sem token ou sem nonce', async () => {
+      await expect(appleLogin({ identityToken: '' })).rejects.toMatchObject({
+        statusCode: 400,
+      });
+      await expect(appleLogin({ nonce: ' ' })).rejects.toMatchObject({
+        statusCode: 400,
+      });
+      expect(appleVerifier.verify).not.toHaveBeenCalled();
+    });
+
+    describe('refresh token da Apple (revogação na exclusão de conta)', () => {
+      beforeEach(() => {
+        mockAppleIdentity();
+        userRepository.findByAppleId.mockResolvedValue(
+          buildUser({ id: 'apple-user', appleId: 'apple-sub-1' }),
+        );
+      });
+
+      it('troca o authorizationCode e salva o refresh token', async () => {
+        await appleLogin({ authorizationCode: 'auth-code' });
+
+        expect(appleClient.exchangeAuthorizationCode).toHaveBeenCalledWith('auth-code');
+        expect(userRepository.setAppleRefreshToken).toHaveBeenCalledWith(
+          'apple-user',
+          'apple-refresh-token',
+        );
+      });
+
+      it('salva o refresh token também na conta recém-criada', async () => {
+        userRepository.findByAppleId.mockResolvedValue(null);
+        userRepository.findByEmail.mockResolvedValue(null);
+        userRepository.create.mockResolvedValue(buildUser({ id: 'new-apple-user' }));
+
+        await appleLogin({ authorizationCode: 'auth-code' });
+
+        expect(userRepository.setAppleRefreshToken).toHaveBeenCalledWith(
+          'new-apple-user',
+          'apple-refresh-token',
+        );
+      });
+
+      it('não chama a Apple sem authorizationCode', async () => {
+        await appleLogin();
+
+        expect(appleClient.exchangeAuthorizationCode).not.toHaveBeenCalled();
+        expect(userRepository.setAppleRefreshToken).not.toHaveBeenCalled();
+      });
+
+      it('não chama a Apple quando a chave .p8 não está configurada', async () => {
+        appleClient.isConfigured.mockReturnValue(false);
+
+        const result = await appleLogin({ authorizationCode: 'auth-code' });
+
+        expect(appleClient.exchangeAuthorizationCode).not.toHaveBeenCalled();
+        expect(result.token).toBeDefined();
+      });
+
+      it('mantém o login quando a troca do código falha', async () => {
+        appleClient.exchangeAuthorizationCode.mockRejectedValue(new Error('invalid_grant'));
+
+        const result = await appleLogin({ authorizationCode: 'auth-code' });
+
+        expect(userRepository.setAppleRefreshToken).not.toHaveBeenCalled();
+        expect(result.user.id).toBe('apple-user');
+      });
+
+      it('não troca o código quando o token é rejeitado', async () => {
+        await expect(
+          appleLogin({ nonce: 'outro-nonce', authorizationCode: 'auth-code' }),
+        ).rejects.toMatchObject({ statusCode: 401 });
+
+        expect(appleClient.exchangeAuthorizationCode).not.toHaveBeenCalled();
       });
     });
   });

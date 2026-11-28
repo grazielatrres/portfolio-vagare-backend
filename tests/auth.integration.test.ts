@@ -53,6 +53,8 @@ function buildUser(overrides: Partial<User> = {}): User {
     email: 'maria@example.com',
     passwordHash: '$2b$10$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ012',
     provider: AuthProvider.local,
+    appleId: null,
+    appleRefreshToken: null,
     resetTokenHash: null,
     resetTokenExpiresAt: null,
     createdAt: now,
@@ -204,6 +206,31 @@ describe('Auth endpoints (integração)', () => {
 
       expect(response.status).toBe(400);
       expect(response.body).toEqual({ error: 'Token do Google é obrigatório' });
+    });
+  });
+
+  describe('POST /auth/apple', () => {
+    it('retorna 400 quando o identityToken está ausente', async () => {
+      const response = await request(app).post('/auth/apple').send({ nonce: 'n' });
+
+      expect(response.status).toBe(400);
+      expect(response.body).toEqual({ error: 'Token da Apple é obrigatório' });
+    });
+
+    it('retorna 400 quando o nonce está ausente', async () => {
+      const response = await request(app).post('/auth/apple').send({ identityToken: 'tok' });
+
+      expect(response.status).toBe(400);
+      expect(response.body).toEqual({ error: 'Nonce do login com Apple é obrigatório' });
+    });
+
+    it('retorna 401 para token que não é da Apple', async () => {
+      const response = await request(app)
+        .post('/auth/apple')
+        .send({ identityToken: 'nao-e-um-jwt', nonce: 'n' });
+
+      expect(response.status).toBe(401);
+      expect(response.body).toEqual({ error: 'Token da Apple inválido' });
     });
   });
 

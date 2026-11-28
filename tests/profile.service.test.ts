@@ -4,6 +4,7 @@ import { AuthProvider, User } from '@prisma/client';
 import { ProfilePayload, ProfileService } from '../src/services/profile.service';
 import { UserRepository } from '../src/repositories/auth/user.repository';
 import { TripRepository } from '../src/repositories/trip.repository';
+import { AppleAuthClient } from '../src/services/auth/appleAuthClient';
 
 function buildUser(overrides: Partial<User> = {}): User {
   const now = new Date();
@@ -13,6 +14,8 @@ function buildUser(overrides: Partial<User> = {}): User {
     email: 'maria@example.com',
     passwordHash: 'hash',
     provider: AuthProvider.local,
+    appleId: null,
+    appleRefreshToken: null,
     resetTokenHash: null,
     resetTokenExpiresAt: null,
     createdAt: now,
@@ -24,6 +27,7 @@ function buildUser(overrides: Partial<User> = {}): User {
 describe('ProfileService', () => {
   let userRepository: jest.Mocked<UserRepository>;
   let tripRepository: jest.Mocked<TripRepository>;
+  let appleClient: jest.Mocked<AppleAuthClient>;
   let profileService: ProfileService;
 
   beforeEach(() => {
@@ -39,7 +43,12 @@ describe('ProfileService', () => {
       countByUser: jest.fn().mockResolvedValue(0),
     } as unknown as jest.Mocked<TripRepository>;
 
-    profileService = new ProfileService(userRepository, tripRepository);
+    appleClient = {
+      isConfigured: jest.fn().mockReturnValue(true),
+      revokeRefreshToken: jest.fn().mockResolvedValue(undefined),
+    } as unknown as jest.Mocked<AppleAuthClient>;
+
+    profileService = new ProfileService(userRepository, tripRepository, appleClient);
   });
 
   describe('getProfile', () => {
@@ -135,6 +144,59 @@ describe('ProfileService', () => {
       });
 
       expect(userRepository.delete).not.toHaveBeenCalled();
+    });
+
+    it('não chama a Apple para conta sem login com Apple', async () => {
+      userRepository.findById.mockResolvedValue(buildUser());
+
+      await profileService.deleteAccount('user-1');
+
+      expect(appleClient.revokeRefreshToken).not.toHaveBeenCalled();
+    });
+
+    it('revoga o acesso na Apple antes de excluir uma conta Apple', async () => {
+      userRepository.findById.mockResolvedValue(
+        buildUser({ provider: AuthProvider.apple, appleRefreshToken: 'apple-refresh' }),
+      );
+      const order: string[] = [];
+      appleClient.revokeRefreshToken.mockImplementation(async () => {
+        order.push('revoke');
+      });
+      userRepository.delete.mockImplementation(async () => {
+        order.push('delete');
+      });
+
+      await profileService.deleteAccount('user-1');
+
+      expect(appleClient.revokeRefreshToken).toHaveBeenCalledWith('apple-refresh');
+      expect(order).toEqual(['revoke', 'delete']);
+    });
+
+    it('exclui a conta mesmo se a Apple recusar a revogação', async () => {
+      userRepository.findById.mockResolvedValue(buildUser({ appleRefreshToken: 'apple-refresh' }));
+      appleClient.revokeRefreshToken.mockRejectedValue(new Error('Apple respondeu 503'));
+
+      await profileService.deleteAccount('user-1');
+
+      expect(userRepository.delete).toHaveBeenCalledWith('user-1');
+    });
+
+    it('exclui sem revogar quando a chave .p8 não está configurada', async () => {
+      userRepository.findById.mockResolvedValue(buildUser({ appleRefreshToken: 'apple-refresh' }));
+      appleClient.isConfigured.mockReturnValue(false);
+
+      await profileService.deleteAccount('user-1');
+
+      expect(appleClient.revokeRefreshToken).not.toHaveBeenCalled();
+      expect(userRepository.delete).toHaveBeenCalledWith('user-1');
+    });
+
+    it('não devolve o refresh token da Apple no perfil', async () => {
+      userRepository.findById.mockResolvedValue(buildUser({ appleRefreshToken: 'apple-refresh' }));
+
+      const result = await profileService.getProfile('user-1');
+
+      expect(JSON.stringify(result)).not.toContain('apple-refresh');
     });
   });
 });

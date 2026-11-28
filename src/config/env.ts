@@ -11,6 +11,13 @@ export const env = {
   // em vez de virar Number('') === 0 e criar sessões já expiradas.
   refreshTokenTtlDays: Number(process.env.REFRESH_TOKEN_TTL_DAYS || 60),
   googleClientId: process.env.GOOGLE_CLIENT_ID ?? '',
+  // Audiência do identityToken do Sign in with Apple = bundle ID do app iOS.
+  appleBundleId: process.env.APPLE_BUNDLE_ID || 'com.grazielatrres.vagare-app',
+  // Chave .p8 do Sign in with Apple: assina o client_secret usado para obter e
+  // revogar o refresh token. Sem as três, o login funciona, mas sem revogação.
+  appleTeamId: process.env.APPLE_TEAM_ID ?? '',
+  appleKeyId: process.env.APPLE_KEY_ID ?? '',
+  applePrivateKey: process.env.APPLE_PRIVATE_KEY ?? '',
   gmailUser: process.env.GMAIL_USER ?? '',
   gmailAppPassword: process.env.GMAIL_APP_PASSWORD ?? '',
   mailFromName: process.env.MAIL_FROM_NAME ?? 'Vagare',

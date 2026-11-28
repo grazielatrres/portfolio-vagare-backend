@@ -57,6 +57,34 @@ export class AuthController {
     }
   }
 
+  async apple(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { identityToken, nonce, fullName, authorizationCode } = req.body as {
+        identityToken?: unknown;
+        nonce?: unknown;
+        fullName?: unknown;
+        authorizationCode?: unknown;
+      };
+
+      if (typeof identityToken !== 'string' || !identityToken) {
+        throw new AppError('Token da Apple é obrigatório', 400);
+      }
+      if (typeof nonce !== 'string' || !nonce) {
+        throw new AppError('Nonce do login com Apple é obrigatório', 400);
+      }
+
+      const result = await authService.appleLogin({
+        identityToken,
+        nonce,
+        fullName: typeof fullName === 'string' ? fullName : null,
+        authorizationCode: typeof authorizationCode === 'string' ? authorizationCode : null,
+      });
+      res.status(200).json(result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
   async refresh(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const { refreshToken } = req.body as { refreshToken?: string };

@@ -110,6 +110,7 @@ describe('cobertura complementar', () => {
           email: 'maria@example.com',
           passwordHash: null,
           provider: AuthProvider.local,
+          appleId: null,
         },
       });
     });

@@ -10,6 +10,7 @@ datasource db {
 enum AuthProvider {
   local
   google
+  apple
 }
 
 enum InfoType {
@@ -24,6 +25,10 @@ model User {
   email               String       @unique
   passwordHash        String?      @map("password_hash")
   provider            AuthProvider @default(local)
+  // `sub` do token da Apple: identifica o usuário mesmo se o e-mail mudar.
+  appleId             String?      @unique @map("apple_id")
+  // Refresh token da Apple, usado só para revogar o acesso ao excluir a conta.
+  appleRefreshToken   String?      @map("apple_refresh_token")
   resetTokenHash      String?      @unique @map("reset_token_hash")
   resetTokenExpiresAt DateTime?    @map("reset_token_expires_at")
   createdAt           DateTime     @default(now()) @map("created_at")

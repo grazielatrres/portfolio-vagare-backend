@@ -4,25 +4,44 @@ import jwt, { JsonWebTokenError, TokenExpiredError } from 'jsonwebtoken';
 import { AuthProvider, User } from '@prisma/client';
 import { OAuth2Client } from 'google-auth-library';
 import { env } from '../../config/env';
+import { captureError, log } from '../../config/observability';
 import { UserRepository } from '../../repositories/auth/user.repository';
 import { SessionRepository } from '../../repositories/auth/session.repository';
 import { MailService } from '../mail/mail.service';
 import { AppError } from '../../types/errors';
 import { AuthenticatedUser, AuthResponse, JwtPayload } from '../../types/express';
 import { getPasswordPolicyError } from './passwordPolicy';
+import {
+  AppleIdentity,
+  AppleIdentityTokenVerifier,
+  AppleKeysUnavailableError,
+} from './appleIdentityToken';
+import { AppleAuthClient, createAppleAuthClient } from './appleAuthClient';
 
 const BCRYPT_ROUNDS = 10;
 const RESET_TOKEN_BYTES = 32;
 const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
 const REFRESH_TOKEN_BYTES = 32;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const APPLE_PRIVATE_RELAY_DOMAIN = '@privaterelay.appleid.com';
+const APPLE_FALLBACK_NAME = 'Usuário Apple';
 
 export interface AuthServiceConfig {
   jwtSecret: string;
   jwtExpiresIn: string;
   refreshTokenTtlDays: number;
   googleClientId: string;
+  appleBundleId: string;
   resetPasswordUrl: string;
+}
+
+export interface AppleLoginInput {
+  identityToken: string;
+  nonce: string;
+  /** Só vem no primeiro login com a Apple. */
+  fullName?: string | null;
+  /** Código de uso único trocado pelo refresh token da Apple (revogação). */
+  authorizationCode?: string | null;
 }
 
 export class AuthService {
@@ -36,9 +55,12 @@ export class AuthService {
       jwtExpiresIn: env.jwtExpiresIn,
       refreshTokenTtlDays: env.refreshTokenTtlDays,
       googleClientId: env.googleClientId,
+      appleBundleId: env.appleBundleId,
       resetPasswordUrl: env.resetPasswordUrl,
     },
     private readonly mailService: MailService = new MailService(),
+    private readonly appleVerifier: AppleIdentityTokenVerifier = new AppleIdentityTokenVerifier(),
+    private readonly appleClient: AppleAuthClient = createAppleAuthClient(),
   ) {
     this.googleClient = new OAuth2Client(this.config.googleClientId);
   }
@@ -118,6 +140,103 @@ export class AuthService {
     }
 
     return this.buildAuthResponse(user);
+  }
+
+  /**
+   * Login com Apple. `nonce` é o valor original gerado pelo app; a Apple recebeu
+   * só o SHA-256 dele, que volta dentro do token. Conferir os dois impede que um
+   * token capturado seja reaproveitado. `fullName` só chega no primeiro login.
+   */
+  async appleLogin({
+    identityToken,
+    nonce,
+    fullName,
+    authorizationCode,
+  }: AppleLoginInput): Promise<AuthResponse> {
+    if (!identityToken?.trim()) {
+      throw new AppError('Token da Apple é obrigatório', 400);
+    }
+    if (!nonce?.trim()) {
+      throw new AppError('Nonce do login com Apple é obrigatório', 400);
+    }
+
+    let identity: AppleIdentity;
+    try {
+      identity = await this.appleVerifier.verify(identityToken, this.config.appleBundleId);
+    } catch (error) {
+      if (error instanceof AppleKeysUnavailableError) {
+        throw new AppError(
+          'Não foi possível validar o login com a Apple agora. Tente novamente.',
+          503,
+        );
+      }
+      throw new AppError('Token da Apple inválido', 401);
+    }
+
+    if (identity.nonce !== this.hashOpaqueToken(nonce)) {
+      throw new AppError('Token da Apple inválido', 401);
+    }
+
+    const user = await this.findOrCreateAppleUser(identity, fullName);
+    await this.saveAppleRefreshToken(user.id, authorizationCode);
+
+    return this.buildAuthResponse(user);
+  }
+
+  private async findOrCreateAppleUser(
+    identity: AppleIdentity,
+    fullName: string | null | undefined,
+  ): Promise<User> {
+    const userByAppleId = await this.userRepository.findByAppleId(identity.sub);
+    if (userByAppleId) {
+      return userByAppleId;
+    }
+
+    if (!identity.email || !identity.emailVerified) {
+      throw new AppError('Não foi possível obter o e-mail da conta Apple', 401);
+    }
+    const email = identity.email.toLowerCase();
+
+    const userByEmail = await this.userRepository.findByEmail(email);
+    if (userByEmail) {
+      if (userByEmail.appleId) {
+        throw new AppError('Este e-mail já está vinculado a outra conta Apple', 409);
+      }
+      // Conta criada antes com o mesmo e-mail (senha ou Google): passa a aceitar a Apple também.
+      return this.userRepository.linkAppleId(userByEmail.id, identity.sub);
+    }
+
+    return this.userRepository.create({
+      name: this.appleDisplayName(fullName, email),
+      email,
+      passwordHash: null,
+      provider: AuthProvider.apple,
+      appleId: identity.sub,
+    });
+  }
+
+  /**
+   * Guarda o refresh token da Apple para revogá-lo quando a conta for excluída.
+   * Uma falha aqui não impede o login: só deixa a revogação sem token.
+   */
+  private async saveAppleRefreshToken(
+    userId: string,
+    authorizationCode: string | null | undefined,
+  ): Promise<void> {
+    if (!authorizationCode) {
+      return;
+    }
+    if (!this.appleClient.isConfigured()) {
+      log('warn', 'Sign in with Apple sem chave .p8 configurada; refresh token não salvo');
+      return;
+    }
+
+    try {
+      const refreshToken = await this.appleClient.exchangeAuthorizationCode(authorizationCode);
+      await this.userRepository.setAppleRefreshToken(userId, refreshToken);
+    } catch (error) {
+      captureError(error, { context: 'AuthService.saveAppleRefreshToken' });
+    }
   }
 
   async hashPassword(password: string): Promise<string> {
@@ -255,6 +374,15 @@ export class AuthService {
 
   private refreshTokenExpiresAt(): Date {
     return new Date(Date.now() + this.config.refreshTokenTtlDays * DAY_MS);
+  }
+
+  private appleDisplayName(fullName: string | null | undefined, email: string): string {
+    const name = fullName?.trim();
+    if (name) {
+      return name;
+    }
+    // O prefixo de um e-mail de retransmissão é aleatório; não serve como nome.
+    return email.endsWith(APPLE_PRIVATE_RELAY_DOMAIN) ? APPLE_FALLBACK_NAME : email.split('@')[0];
   }
 
   private toPublicUser(user: User): AuthenticatedUser {

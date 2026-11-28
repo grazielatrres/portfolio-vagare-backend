@@ -1,7 +1,9 @@
 import { AuthProvider, User } from '@prisma/client';
+import { captureError, log } from '../config/observability';
 import { UserRepository } from '../repositories/auth/user.repository';
 import { TripRepository } from '../repositories/trip.repository';
 import { NotFoundError, ValidationError } from '../types/errors';
+import { AppleAuthClient, createAppleAuthClient } from './auth/appleAuthClient';
 
 export interface ProfilePayload {
   name: string;
@@ -22,6 +24,7 @@ export class ProfileService {
   constructor(
     private readonly userRepository: UserRepository = new UserRepository(),
     private readonly tripRepository: TripRepository = new TripRepository(),
+    private readonly appleClient: AppleAuthClient = createAppleAuthClient(),
   ) {}
 
   async getProfile(userId: string): Promise<ProfileResponse> {
@@ -40,9 +43,30 @@ export class ProfileService {
   }
 
   async deleteAccount(userId: string): Promise<void> {
-    const user = await this.userRepository.findById(userId);
-    this.ensureFound(user);
+    const user = this.ensureFound(await this.userRepository.findById(userId));
+    await this.revokeAppleAccess(user);
     await this.userRepository.delete(userId);
+  }
+
+  /**
+   * A Apple exige revogar o acesso do app ao excluir uma conta que usou o login
+   * com Apple. Uma falha da Apple não impede a exclusão: os dados do usuário
+   * saem do nosso banco de qualquer forma, e o erro fica registrado.
+   */
+  private async revokeAppleAccess(user: User): Promise<void> {
+    if (!user.appleRefreshToken) {
+      return;
+    }
+    if (!this.appleClient.isConfigured()) {
+      log('warn', 'Conta Apple excluída sem revogação: chave .p8 não configurada');
+      return;
+    }
+
+    try {
+      await this.appleClient.revokeRefreshToken(user.appleRefreshToken);
+    } catch (error) {
+      captureError(error, { context: 'ProfileService.revokeAppleAccess' });
+    }
   }
 
   private validatePayload(data: ProfilePayload): void {
