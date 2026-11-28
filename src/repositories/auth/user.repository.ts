@@ -6,6 +6,7 @@ export interface CreateUserData {
   email: string;
   passwordHash?: string | null;
   provider?: AuthProvider;
+  appleId?: string | null;
 }
 
 export interface UpdateUserData {
@@ -22,6 +23,10 @@ export class UserRepository {
     return prisma.user.findUnique({ where: { id } });
   }
 
+  async findByAppleId(appleId: string): Promise<User | null> {
+    return prisma.user.findUnique({ where: { appleId } });
+  }
+
   async create(data: CreateUserData): Promise<User> {
     return prisma.user.create({
       data: {
@@ -29,8 +34,17 @@ export class UserRepository {
         email: data.email,
         passwordHash: data.passwordHash ?? null,
         provider: data.provider ?? AuthProvider.local,
+        appleId: data.appleId ?? null,
       },
     });
+  }
+
+  async linkAppleId(id: string, appleId: string): Promise<User> {
+    return prisma.user.update({ where: { id }, data: { appleId } });
+  }
+
+  async setAppleRefreshToken(id: string, appleRefreshToken: string): Promise<void> {
+    await prisma.user.update({ where: { id }, data: { appleRefreshToken } });
   }
 
   async update(id: string, data: UpdateUserData): Promise<User> {

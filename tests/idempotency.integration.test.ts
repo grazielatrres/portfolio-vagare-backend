@@ -49,6 +49,8 @@ const owner: User = {
   email: 'maria@example.com',
   passwordHash: 'hash',
   provider: AuthProvider.local,
+  appleId: null,
+  appleRefreshToken: null,
   resetTokenHash: null,
   resetTokenExpiresAt: null,
   createdAt: new Date(),
