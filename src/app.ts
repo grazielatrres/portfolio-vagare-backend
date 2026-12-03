@@ -18,8 +18,17 @@ export function createApp() {
   const app = express();
 
   app.set('trust proxy', 1);
+  // Sem ETag não há revalidação: o OkHttp do app no Android guardava as respostas
+  // e o 304 sem corpo chegava ao app como erro (ver tests/httpCache.test.ts).
+  app.set('etag', false);
 
   app.use(requestLogger);
+  // Respostas autenticadas com dados pessoais (LGPD) não ficam no cache HTTP do
+  // aparelho; o app já mantém o próprio cache offline.
+  app.use((_req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+  });
   app.use(cors());
   app.use(express.json());
 
