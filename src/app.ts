@@ -8,6 +8,7 @@ import { expenseRoutes } from './routes/expense.routes';
 import { budgetRoutes } from './routes/budget.routes';
 import { infoRoutes } from './routes/info.routes';
 import { profileRoutes } from './routes/profile.routes';
+import { resetPasswordPageRoutes } from './routes/resetPasswordPage.routes';
 import { errorMiddleware } from './middlewares/error.middleware';
 import { requestLogger } from './middlewares/requestLogger.middleware';
 import { apiRateLimiter } from './middlewares/rateLimit.middleware';
@@ -49,6 +50,7 @@ export function createApp() {
 
   app.use(apiRateLimiter);
 
+  app.use('/reset-password', resetPasswordPageRoutes);
   app.use('/auth', authRoutes);
   app.use('/trips', tripRoutes);
   app.use('/trips/:tripId/activities', activityRoutes);

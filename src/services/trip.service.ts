@@ -36,9 +36,6 @@ export class TripService {
   }
 
   async updateTrip(id: string, userId: string, data: TripPayload): Promise<Trip> {
-    // A moeda é definida na criação e não muda depois: orçamento e gastos já
-    // registrados foram lançados nela, e trocá-la distorceria esses valores.
-    // Por isso `currency` é ignorada aqui (nem validada).
     return this.ensureFound(
       await this.tripRepository.update(id, userId, this.validateTripFields(data)),
     );
